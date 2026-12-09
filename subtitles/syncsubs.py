@@ -1,5 +1,5 @@
 """
-version 1.04
+version 1.05
 Subtitle file-names should end with a . followed by the language tag.
 For example: Juno.2007.AMZN.WEB.en-us.srt
 Anything that comes before ".en-us" can be whatever you want.
@@ -10,14 +10,32 @@ pip install ffsubsync
 ffmpeg https://ffmpeg.org/download.html
 ffmpeg must be added to your PATH.
 """
+
 import argparse
+import logging
 import os
 import re
-import subprocess
 import sys
 import time
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from argparse import Namespace
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
+
+import numpy as np
+from ffsubsync.aligners import FFTAligner, MaxScoreAligner
+from ffsubsync.constants import SAMPLE_RATE
+from ffsubsync.ffsubsync import (
+    get_framerate_ratios_to_try,
+    get_srt_pipe_maker,
+    make_parser,
+    make_reference_pipe,
+)
+from ffsubsync.generic_subtitles import GenericSubtitlesFile
+from ffsubsync.sklearn_shim import Pipeline
+from ffsubsync.subtitle_transformers import SubtitleScaler, SubtitleShifter
+
+# ffsubsync logs a lot at INFO level; we print our own summary instead
+logging.getLogger("ffsubsync").setLevel(logging.WARNING)
 
 ALPHABETICAL_CODE_MAP = {
     "en-US": "american.en-US",
@@ -30,8 +48,8 @@ ALPHABETICAL_CODE_MAP = {
     "bs": "bosnian.bs",
     "bg": "bulgarian.bg",
     "zh-Hans": "chinese.simplified.zh-Hans",
-    "zh-Hant": "chinese.traditional.zh-Hant",
     "yue-Hant": "chinese.traditional.cantonese.zh-Hant",
+    "zh-Hant": "chinese.traditional.zh-Hant",
     "hr": "croatian.hr",
     "nl": "dutch.nl",
     "nl-BE": "dutch.nl-BE",
@@ -40,9 +58,9 @@ ALPHABETICAL_CODE_MAP = {
     "fr-CA": "french.quebec.fr-CA",
     "gl": "galacian.gl",
     "ka": "georgian.ka",
-    "de": "german.1.de",
-    "de-AT": "german.austrian.de-AT",
-    "de-CH": "german.swiss.de-CH",
+    "de": "german.de",
+    "de-AT": "german.de-AT",
+    "de-CH": "german.de-CH",
     "el": "greek.el",
     "is": "icelandic.is",
     "id": "indonesian.id",
@@ -58,32 +76,36 @@ ALPHABETICAL_CODE_MAP = {
     "ml": "malayam.ml",
     "mr": "marathi.mr",
     "fa": "persian.fa",
-    "pt-PT": "portuguese.pt-PT",
+    "pt-PT": "portuguese.iberian.pt-PT",
+    "pt-BR": "portuguese.pt-BR",
     "sr": "serbian.sr",
-    "es-ES": "spain.es-ES",
-    "es-419": "spanish.es-419",
+    "es-ES": "spanish.castillian.es-ES",
+    "es-419": "spanish.latin.es-419",
     "tl": "tagalog.tl",
     "cy": "welsh.cy",
 }
 ALPHABETICAL_CODE_MAP_LOWER = {k.lower(): v for k, v in ALPHABETICAL_CODE_MAP.items()}
 
 AUDIO_EXTENSIONS = [
-    ".ac3", ".ec3", ".eac3", ".aac", ".flac", ".wav",
-    ".thd", ".dts", ".dtshd", ".dtsma", ".opus", ".ogg",
-    ".dtshr", ".mlp", ".w64"
+    ".ac3",
+    ".ec3",
+    ".eac3",
+    ".aac",
+    ".flac",
+    ".wav",
+    ".thd",
+    ".dts",
+    ".dtshd",
+    ".dtsma",
+    ".opus",
+    ".ogg",
+    ".dtshr",
+    ".mlp",
+    ".w64",
 ]
 
-PROGRESS_PATTERN = re.compile(r"^\s*\d{1,3}%\|.*$")
-SRT_PATTERN = re.compile(
-    r"\['([^']*?\.srt)'\]\.\.\.",
-    re.DOTALL
-)
-SCORE_PATTERN = re.compile(r"score:\s*(-?[0-9.]+)")
-OFFSET_PATTERN = re.compile(r"offset seconds:\s*([0-9.\-]+)")
-FRAMERATE_PATTERN = re.compile(r"framerate scale factor:\s*([0-9.]+)")
 
-
-def make_box(title, lines):
+def make_box(title: str, lines: list[str]) -> str:
     content = [title] + lines
     width = max(len(line) for line in content)
 
@@ -108,11 +130,11 @@ def get_alphabetical_lang_code(lang_code: str) -> str:
     mapped = ALPHABETICAL_CODE_MAP_LOWER.get(base_code.lower(), base_code)
     # re-append [sdh], [cc], or [forced] if present
     if "[" in lang_code:
-        mapped += lang_code[lang_code.index("["):]
+        mapped += lang_code[lang_code.index("[") :]
     return mapped
-    
 
-def find_audio_file(directory: Path, specified: Path = None) -> Path:
+
+def find_audio_file(directory: Path) -> Path:
     """
     Get the first audio file in the specified directory
     with an extension matching an extension in AUDIO_EXTENSIONS.
@@ -121,127 +143,182 @@ def find_audio_file(directory: Path, specified: Path = None) -> Path:
         files = list(directory.glob(f"*{ext}"))
         if files:
             return files[0].resolve()
-    
+
     print(f"No audio file found in {directory} with extensions: {AUDIO_EXTENSIONS}")
     sys.exit(1)
 
 
-def process_subtitle(mkv_file: Path, subtitle_file: Path, output_dir: Path, no_fix_framerate: bool = False, gss: bool = False):
-    """Sync and rename (if needed) one subtitle file using ffsubsync."""
+def make_ffs_args(audio_file: Path, no_fix_framerate: bool = False, gss: bool = False) -> Namespace:
+    """
+    Build the same argparse.Namespace the `ffs` CLI would, so every ffsubsync
+    setting has its normal default. Only the options this script exposes are overridden.
+    """
+    args = make_parser().parse_args([str(audio_file)])
+    args.no_fix_framerate = no_fix_framerate
+    args.gss = gss
+    return args
+
+
+def extract_reference_speech(args: Namespace) -> np.ndarray:
+    """
+    Reads the audio and extracts speech segments.
+    Returns the speech array (one 0..1 value per 10ms) that every subtitle is aligned against.
+    """
+    reference_pipe = make_reference_pipe(args)
+    reference_pipe.fit(args.reference)
+    return reference_pipe.transform(args.reference)
+
+
+def get_output_file(subtitle_file: Path, output_dir: Path) -> Path:
     filename = subtitle_file.stem
-    parts = filename.split('.')
+    parts = filename.split(".")
     lang_code = parts[-1] if len(parts) > 1 else None
     if not lang_code:
-        output_file = output_dir / f"{filename}.srt"
-    else:
-        new_file_name = filename.rsplit('.', 1)[0]
-        new_file_name = re.sub(r"\.+", ".", new_file_name).strip(".")
-        alphabetical_lang_code = get_alphabetical_lang_code(lang_code)
-        ENGLISH_CODES = {"en", "american.en-US", "australian.en-AU", "british.en-GB", "canadian.en-CA",
-                         "en[sdh]", "american.en-US[sdh]", "australian.en-AU[sdh]", "british.en-GB[sdh]",
-                         "canadian.en-CA[sdh]"}
-        if alphabetical_lang_code in ENGLISH_CODES:
-            alphabetical_lang_code = "_" + alphabetical_lang_code
-        output_file = output_dir / f"{new_file_name}.{alphabetical_lang_code}.srt"
-    
+        return output_dir / f"{filename}.srt"
 
-    cmd = [
-        "ffs",
-        str(mkv_file),
-        "-i", str(subtitle_file),
-        "-o", str(output_file),
-    ]
-    if no_fix_framerate:
-        cmd.append("--no-fix-framerate")
-    if gss:
-        cmd.append("--gss")
-    
+    new_file_name = filename.rsplit(".", 1)[0]
+    new_file_name = re.sub(r"\.+", ".", new_file_name).strip(".")
+    alphabetical_lang_code = get_alphabetical_lang_code(lang_code)
+    ENGLISH_CODES = {
+        "en",
+        "american.en-US",
+        "australian.en-AU",
+        "british.en-GB",
+        "canadian.en-CA",
+        "en[sdh]",
+        "american.en-US[sdh]",
+        "australian.en-AU[sdh]",
+        "british.en-GB[sdh]",
+        "canadian.en-CA[sdh]",
+        "en[forced]",
+        "american.en-US[forced]",
+        "australian.en-AU[forced]",
+        "british.en-GB[forced]",
+        "canadian.en-CA[forced]",
+    }
+    if alphabetical_lang_code in ENGLISH_CODES:
+        alphabetical_lang_code = "_" + alphabetical_lang_code
+    return output_dir / f"{new_file_name}.{alphabetical_lang_code}.srt"
+
+
+def process_subtitle(
+    reference_speech: np.ndarray,
+    args: Namespace,
+    subtitle_file: Path,
+    output_dir: Path,
+) -> str:
+    """
+    Sync and rename (if needed) one subtitle file against the already-extracted reference speech.
+    This mirrors the per-subtitle part of ffsubsync's try_sync().
+    """
+    output_file = get_output_file(subtitle_file, output_dir)
+    srtin = str(subtitle_file)
+
     try:
-        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        log = result.stdout.splitlines() + result.stderr.splitlines()
-        filtered_output = "\n".join([line for line in log if not PROGRESS_PATTERN.match(line)])
-        lines = []
-        score = SCORE_PATTERN.search(filtered_output)
-        if score:
-            lines.append(f"score: {score.group(1)}")
+        # One pipeline per framerate ratio to try (1.0 first, then the common ratios).
+        # When --gss is on, get_framerate_ratios_to_try() adds a None entry, which makes
+        # the pipe maker return a callable that MaxScoreAligner runs golden-section search on.
+        pipe_maker = get_srt_pipe_maker(args, srtin)
+        srt_pipes = [pipe_maker(1.0)] + [pipe_maker(r) for r in get_framerate_ratios_to_try(args)]
+        for pipe in srt_pipes:
+            if not callable(pipe):
+                pipe.fit(srtin)
 
-        offset = OFFSET_PATTERN.search(filtered_output)
-        if offset:
-            lines.append(f"offset seconds: {offset.group(1)}")
+        # The reference speech is only read here, never modified, so threads can share it
+        (score, offset_samples), best_pipe = MaxScoreAligner(FFTAligner, srtin, SAMPLE_RATE, args.max_offset_seconds).fit_transform(
+            reference_speech, srt_pipes
+        )
 
-        framerate = FRAMERATE_PATTERN.search(filtered_output)
-        if framerate:
-            lines.append(f"framerate scale factor: {framerate.group(1)}")
+        offset_seconds: float = offset_samples / float(SAMPLE_RATE) + args.apply_offset_seconds
+        scale_step: SubtitleScaler = best_pipe.named_steps["scale"]
 
+        out_subs: GenericSubtitlesFile = Pipeline([("shift", SubtitleShifter(offset_seconds))]).fit_transform(scale_step.subs_)
+        if args.output_encoding != "same":
+            out_subs = out_subs.set_encoding(args.output_encoding)
+        out_subs.write_file(str(output_file))
+
+        lines = [
+            f"score: {score:.3f}",
+            f"offset seconds: {offset_seconds:.3f}",
+            f"framerate scale factor: {scale_step.scale_factor:.3f}",
+        ]
         return make_box(subtitle_file.name, lines)
-    except subprocess.CalledProcessError as e:
-        print(f"Failed: {subtitle_file.name} {e.returncode}")
-    except FileNotFoundError:
-        print("Failed: ffsubsync not found in PATH.")
+    except Exception as e:
+        return f"Failed: {subtitle_file.name} ({type(e).__name__}: {e})"
 
 
-def parse_args():
+def parse_args() -> Namespace:
     parser = argparse.ArgumentParser(description="Sync subtitles to a reference audio file using ffsubsync.")
-    parser.add_argument("subs_directory", help="Directory containing the subtitles to sync")
-    parser.add_argument("--no-framerate", action='store_true',
-                    help="Tells ffsubsync to assume the framerate of the subtitle is already correct")
-    parser.add_argument("--gss", action='store_true',
-                    help="Enables the gss option in ffsubsync resulting in many more framerate and offset values being tried during syncing")
-    parser.add_argument("--audio", type=str, default=None,
-                    help="Optional audio file to sync to")
-    parser.add_argument("--max-workers", type=int, default=None,
-                        help="Maximum number of parallel subtitle syncs (default: CPU thread count (max 4))\n"
-                             "Note that each additional subtitle processed has diminishing returns for total runtime")
+    parser.add_argument("subs_path", help="Directory containing the subtitles to sync or a single subtitle file")
+    parser.add_argument(
+        "--no-framerate", action="store_true", help="Tells ffsubsync to assume the framerate of the subtitle is already correct"
+    )
+    parser.add_argument(
+        "--gss",
+        action="store_true",
+        help="Enables the gss option in ffsubsync resulting in many more framerate and offset values being tried during syncing",
+    )
+    parser.add_argument("--audio", type=str, default=None, help="Optional audio file to sync to")
+    parser.add_argument(
+        "--max-workers",
+        type=int,
+        default=None,
+        help="Maximum number of parallel subtitle syncs (default: CPU thread count (max 4))\n"
+        "Note that each additional subtitle processed has diminishing returns for total runtime",
+    )
     return parser.parse_args()
 
 
-def main():
+def main() -> None:
     args = parse_args()
 
-    subs_directory = Path(args.subs_directory).resolve()
-    if not subs_directory.exists():
-        print(f"Error: Directory not found: {subs_directory}")
+    subs_path = Path(args.subs_path).resolve()
+    if not subs_path.exists():
+        print(f"Error - Directory not found: {subs_path}")
         sys.exit(1)
-    audio_file = Path(args.audio) if args.audio else find_audio_file(subs_directory.parent)
+
+    if args.audio:
+        audio_file = Path(args.audio)
+    else:
+        if subs_path.is_dir():
+            audio_file = find_audio_file(subs_path.parent)
+        else:
+            audio_file = find_audio_file(subs_path.parent.parent)
+
     if not audio_file.exists():
-        print(f"Error: Audio file not found: {audio_file}")
+        print(f"Error - Audio file not found: {audio_file}")
         sys.exit(1)
-    
-    temp_mkv = audio_file.with_suffix(".mkv")
-    audio_file.rename(temp_mkv)
-    
-    synced_dir = subs_directory / "synced"
+
+    synced_dir = subs_path / "synced" if subs_path.is_dir() else subs_path.parent / "synced"
+
+    if subs_path.is_file():
+        srt_files = [subs_path]
+    else:
+        srt_files = list(subs_path.glob("*.srt"))
+    if not srt_files:
+        print(f"No .srt files found in {subs_path}")
+        sys.exit(1)
     synced_dir.mkdir(exist_ok=True)
 
-    try:
-        srt_files = list(subs_directory.glob("*.srt"))
-        if not srt_files:
-            print(f"No .srt files found in {subs_directory}")
-            sys.exit(1)
-    
-        print(f"Using audio to sync: {audio_file.name}")
-        print(f"Found {len(srt_files)} subtitles in {subs_directory}")
-        cores = os.cpu_count() or 4
-        workers = (
-            min(cores // 2, 4)
-            if args.max_workers is None
-            else args.max_workers
-        )
-        print(f"Processing in parallel (max workers = {workers})...\n")
-        start = time.perf_counter()
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            futures = [
-                executor.submit(process_subtitle, temp_mkv, s, synced_dir, args.no_framerate, args.gss)
-                for s in srt_files
-            ]
+    print(f"Using audio to sync: {audio_file.name}")
+    print(f"Found {len(srt_files)} subtitles in {subs_path}")
 
-            for future in as_completed(futures):
-                print(future.result())
-        end = time.perf_counter()
-        print(f"Total time elapsed: {end - start:.3f} seconds")
-    finally:
-        if temp_mkv.exists():
-            temp_mkv.rename(audio_file)
+    start = time.perf_counter()
+    print("Reading audio and extracting speech segments...")
+    ffs_args = make_ffs_args(audio_file, args.no_framerate, args.gss)
+    reference_speech = extract_reference_speech(ffs_args)
+    print(f"Speech extraction took {time.perf_counter() - start:.3f} seconds\n")
+
+    cores = os.cpu_count() or 4
+    workers = max(1, min(cores // 2, 4)) if args.max_workers is None else args.max_workers
+    print(f"Syncing in parallel (max workers = {workers})...\n")
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(process_subtitle, reference_speech, ffs_args, s, synced_dir) for s in srt_files]
+
+        for future in as_completed(futures):
+            print(future.result())
+    end = time.perf_counter()
+    print(f"Total time elapsed: {end - start:.3f} seconds")
     print("\nAll tasks complete.")
 
 
